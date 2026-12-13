@@ -1,0 +1,85 @@
+name: 每日同步 ex.jpg 与 ex.json
+
+on:
+  schedule:
+    # GitHub Actions 的 cron 使用 UTC：12:00 UTC = 20:00 Asia/Shanghai
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-ex
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # 三个源内容一致（重复地址已去重），任一可用即可
+      SOURCES: >-
+        https://9280.kstore.vip/aiwex.json
+        https://9280.kstore.vip/wex.json9
+      # ex.json 中 spider 的固定值，始终不随上游变化
+      FIXED_SPIDER: 'https://v6.gh-proxy.org/https://github.com/2026buhui/erxiao/blob/main/ex.jpg'
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 强制下载原图并生成 ex.json
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 1) 依次尝试源站，取回第一个可用且含 spider 字段的 JSON
+          SRC=''
+          for u in $SOURCES; do
+            echo "尝试源站: $u"
+            if curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 60 \
+                 -A 'Mozilla/5.0' "$u" -o /tmp/source.json \
+               && jq -e '[.. | objects | has("spider")] | any' /tmp/source.json >/dev/null 2>&1; then
+              SRC=/tmp/source.json
+              echo "使用源站: $u"
+              break
+            fi
+          done
+          if [ -z "$SRC" ]; then
+            echo '::error::所有源站均不可用，或返回内容不含 spider 字段'
+            exit 1
+          fi
+
+          # 2) 按 spider 字段的真实地址下载，强制覆盖 ex.jpg（不存在则创建）
+          SPIDER_URL=$(jq -r '[.. | objects | .spider // empty] | first // empty' "$SRC")
+          if [ -z "$SPIDER_URL" ]; then
+            echo '::error::spider 字段为空'
+            exit 1
+          fi
+          echo "下载地址: $SPIDER_URL"
+          curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 300 \
+               -A 'Mozilla/5.0' "$SPIDER_URL" -o ex.jpg
+          test -s ex.jpg || { echo '::error::ex.jpg 为空'; exit 1; }
+          echo "ex.jpg 大小: $(stat -c%s ex.jpg) 字节"
+
+          # 3) 原样保存 JSON 内容，但把 spider 固定为指定地址（不存在则创建）
+          jq --arg s "$FIXED_SPIDER" \
+             'walk(if type == "object" and has("spider") then .spider = $s else . end)' \
+             "$SRC" > ex.json
+          jq -e --arg s "$FIXED_SPIDER" \
+             '[.. | objects | .spider // empty] | all(. == $s)' ex.json >/dev/null
+
+      - name: 提交并推送
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # -f：即便被 .gitignore 忽略也强制纳入，保证两个文件一定存在
+          git add -f ex.jpg ex.json
+          if git diff --cached --quiet; then
+            echo '内容无变化，跳过提交（本次仍已强制下载覆盖）'
+          else
+            git commit -m "chore: 每日强制同步 ex.jpg / ex.json ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git push
+          fi
