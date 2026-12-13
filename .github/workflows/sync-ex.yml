@@ -51,16 +51,58 @@ jobs:
           fi
 
           # 2) 按 spider 字段的真实地址下载，强制覆盖 ex.jpg（不存在则创建）
+          #    上游 spider 形如 .../2026/12/12/xxx.jpg;md5;<校验串>：
+          #    ;md5; 之后是 CDN 附加校验串，OSS 常因此直接 404；
+          #    且按日期生成的临时图可能已被清理。以下按多种变体依次重试。
           SPIDER_URL=$(jq -r '[.. | objects | .spider // empty] | first // empty' "$SRC")
           if [ -z "$SPIDER_URL" ]; then
             echo '::error::spider 字段为空'
             exit 1
           fi
           echo "下载地址: $SPIDER_URL"
-          curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 300 \
-               -A 'Mozilla/5.0' "$SPIDER_URL" -o ex.jpg
-          test -s ex.jpg || { echo '::error::ex.jpg 为空'; exit 1; }
-          echo "ex.jpg 大小: $(stat -c%s ex.jpg) 字节"
+
+          CLEAN="${SPIDER_URL%%;*}"          # 去掉 ;md5;... 校验串
+          URLS=("$SPIDER_URL" "$CLEAN" "${SPIDER_URL/#http:/https:}")
+          if [ "$CLEAN" != "${CLEAN#http://}" ]; then
+            URLS+=("https://${CLEAN#http://}")
+          fi
+
+          download() {
+            local url="$1" code size magic
+            echo "尝试下载: $url"
+            code=$(curl -sSL --retry 3 --retry-all-errors --retry-delay 5 \
+                       --connect-timeout 15 --max-time 300 \
+                       -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' \
+                       -H 'Referer: https://9280.kstore.vip/' \
+                       -o /tmp/ex.jpg.new -w '%{http_code}' "$url") || return 1
+            size=$(stat -c%s /tmp/ex.jpg.new 2>/dev/null || echo 0)
+            echo "  HTTP $code, ${size} 字节"
+            [ "$code" = "200" ] || return 1
+            [ "$size" -gt 1024 ] || { echo '  ⚠ 内容过小，跳过'; return 1; }
+            magic=$(head -c 1 /tmp/ex.jpg.new)
+            if [ "$magic" = '<' ] || [ "$magic" = '{' ]; then
+              echo '  ⚠ 疑似错误页，跳过'
+              return 1
+            fi
+          }
+
+          OK=0
+          for u in "${URLS[@]}"; do
+            [ -n "$u" ] || continue
+            if download "$u"; then
+              mv -f /tmp/ex.jpg.new ex.jpg
+              OK=1
+              echo "✓ 已强制覆盖 ex.jpg: $(stat -c%s ex.jpg) 字节（来源 $u）"
+              break
+            fi
+          done
+          if [ "$OK" -eq 0 ]; then
+            echo '::warning title=ex.jpg 下载失败::spider 全部变体均不可用（当日图片过期或 ;md5; 校验串导致 404）；本次保留仓库已有 ex.jpg，ex.json 仍照常更新'
+            if [ ! -e ex.jpg ]; then
+              echo '::error::仓库中无 ex.jpg 且本次下载失败，无法创建有效文件'
+              exit 1
+            fi
+          fi
 
           # 3) 原样保存 JSON 内容，但把 spider 固定为指定地址（不存在则创建）
           jq --arg s "$FIXED_SPIDER" \
