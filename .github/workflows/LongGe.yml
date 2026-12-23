@@ -15,14 +15,13 @@ concurrency:
 
 jobs:
   update:
-    # 关键：改为国内机器上的自托管 runner，下载走国内网络
-    runs-on: self-hosted
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
 
-      - name: 读取 spider 并强制下载替换 lg.jar
+      - name: 取 spider 直链并强制下载替换 lg.jar
         env:
           API_URL: https://lg.cmvip.cn/output/api.json
         run: |
@@ -30,9 +29,10 @@ jobs:
           UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36'
 
           # 1) 拉取接口配置
-          curl -fsSL --retry 3 --retry-delay 5 -A "$UA" "$API_URL" -o api.json
+          curl -fsSL --connect-timeout 15 --max-time 60 --retry-all-errors --retry 3 --retry-delay 5 \
+               -A "$UA" "$API_URL" -o api.json
 
-          # 2) 取 spider 字段，按 "URL;md5;哈希" 格式截掉后面的 md5，只留 jar 直链
+          # 2) spider 格式为 "URL;md5;哈希"，取第一个分号前的纯 jar 直链
           JAR_URL=$(python3 -c '
           import json
           with open("api.json", encoding="utf-8") as f:
@@ -45,19 +45,75 @@ jobs:
             *) echo "::error::spider 解析结果不是 http(s) 链接: $JAR_URL"; exit 1 ;;
           esac
 
-          # 3) 无条件强制下载（不做更新判断、不带时间戳/缓存条件）
-          curl -fsSL --retry 3 --retry-delay 5 -A "$UA" "$JAR_URL" -o lg.jar.tmp
+          # 下载并校验：必须是非空且有效的 jar/zip，否则视为失败继续换通道
+          try_dl() {
+            local label="$1"; shift
+            echo "::group::尝试通道：$label"
+            rm -f lg.jar.dl
+            if curl -fsSL --connect-timeout 15 --max-time 180 --retry-all-errors --retry 2 --retry-delay 3 \
+                    -A "$UA" "$@" -o lg.jar.dl \
+               && python3 -c 'import os,sys,zipfile;p="lg.jar.dl";sys.exit(0 if os.path.getsize(p)>0 and zipfile.is_zipfile(p) else 1)'; then
+              echo "✅ $label 成功，$(stat -c%s lg.jar.dl) bytes"
+              echo "::endgroup::"
+              return 0
+            fi
+            echo "⚠️ $label 失败，换下一个通道"
+            echo "::endgroup::"
+            return 1
+          }
 
-          # 4) 防呆校验：非空且是有效的 jar/zip，避免把错误页写成 jar
-          python3 -c '
-          import os, sys, zipfile
-          p = "lg.jar.tmp"
-          if os.path.getsize(p) == 0 or not zipfile.is_zipfile(p):
-              sys.exit("下载内容不是有效 jar 包，放弃替换")
-          '
+          # 通道 1：直连（强制 IPv4，避开 runner 无 IPv6 时的空等）
+          OK=0
+          if try_dl "直连 (IPv4)" -4 "$JAR_URL"; then OK=1; fi
 
-          # 5) 强制覆盖，统一命名
-          mv -f lg.jar.tmp lg.jar
+          # 通道 2：开启 Cloudflare WARP 获得 IPv6 出网，再连国内 IPv6-only 下载节点
+          # AllowedIPs 仅 ::/0，IPv4 流量（含 github.com）不受影响
+          if [ "$OK" = 0 ]; then
+            echo "::group::配置 WARP IPv6 通道"
+            sudo apt-get -y -qq update || true
+            if [ "$(lsb_release -rs | awk -F. '{print $1$2}')" -ge 2404 ]; then
+              sudo apt-get -y -qq install --no-install-recommends wireguard-tools iproute2 resolvconf dnsutils || true
+            else
+              sudo apt-get -y -qq install --no-install-recommends wireguard-tools iproute2 openresolv dnsutils || true
+            fi
+            LAN=$(ip route get 192.168.193.10 | grep -oP 'src \K\S+')
+            sudo tee /etc/wireguard/warp.conf >/dev/null <<EOF
+          [Interface]
+          PrivateKey = cKE7LmCF61IhqqABGhvJ44jWXp8fKymcMAEVAzbDF2k=
+          Address = 172.16.0.2/32
+          Address = fd01:5ca1:ab1e:823e:e094:eb1c:ff87:1fab/128
+          PostUp = ip -4 rule add from $LAN lookup main
+          PostDown = ip -4 rule delete from $LAN lookup main
+          DNS = 1.1.1.1,8.8.8.8,2606:4700:4700::1111
+          MTU = 1280
+          [Peer]
+          PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+          AllowedIPs = ::/0
+          Endpoint = engage.cloudflareclient.com:2408
+          EOF
+            sudo wg-quick up warp || echo "⚠️ WARP 启动失败，继续尝试后续通道"
+            curl -s6 -m 10 https://speed.cloudflare.com/meta || true
+            echo "::endgroup::"
+            if try_dl "WARP IPv6 直连" "$JAR_URL"; then OK=1; fi
+          fi
+
+          # 通道 3：公共反代兜底（无需任何账号或 Secret）
+          if [ "$OK" = 0 ]; then
+            ENC=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=""))' "$JAR_URL")
+            if try_dl "公共反代 codetabs" "https://api.codetabs.com/v1/proxy?quest=$ENC"; then OK=1; fi
+            if [ "$OK" = 0 ] && try_dl "公共反代 allorigins" "https://api.allorigins.win/raw?url=$ENC"; then OK=1; fi
+          fi
+
+          if [ "$OK" = 0 ]; then
+            echo "::error::所有通道均无法下载有效 jar，本次不覆盖已有 lg.jar"
+            exit 1
+          fi
+
+          # 3) 关掉 WARP（若开过），避免影响后续 git push
+          if [ -f /etc/wireguard/warp.conf ]; then sudo wg-quick down warp || true; fi
+
+          # 4) 无条件强制覆盖，统一命名（不比对更新、不带时间戳条件）
+          mv -f lg.jar.dl lg.jar
           rm -f api.json
           ls -lh lg.jar
           sha256sum lg.jar
@@ -72,5 +128,6 @@ jobs:
             echo "内容与上次一致，跳过提交（本次仍已强制下载并替换）"
           else
             git commit -m "chore: 每日强制更新 lg.jar"
-            git push
+            # 与仓库里其它工作流并发推送时，自动 rebase 重试一次
+            git push || { git pull --rebase origin "$GITHUB_REF_NAME"; git push; }
           fi
