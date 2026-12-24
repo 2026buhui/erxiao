@@ -1,0 +1,157 @@
+name: 每晚23点强制更新 aa.png
+
+on:
+  schedule:
+    # GitHub Actions 的 cron 使用 UTC：15:00 UTC = 北京时间 23:00
+    - cron: '0 15 * * *'
+  # 也可在 Actions 页面手动点 Run workflow 立即跑一次
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: force-update-aa-png
+  cancel-in-progress: false
+
+env:
+  # 第一个网址：待解密的接口地址
+  CONFIG_URL: https://15318.kstore.space/easytv.jpg
+  # 第二个网址：解密工具页面
+  DECODER_URL: http://xn--nsr30b.cc/jm/
+  # 解密工具后端接口（兜底）。前端 JS 变更时改这里即可
+  DECODE_API: http://xn--nsr30b.cc/api/decode.php
+  OUT_FILE: aa.png
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解密接口并强制下载覆盖 aa.png
+        run: |
+          python3 - <<'PY'
+          import os, re, json, shutil, urllib.request, urllib.parse, urllib.error
+
+          CONFIG_URL = os.environ['CONFIG_URL']
+          DECODER_URL = os.environ['DECODER_URL']
+          DECODE_API = os.environ['DECODE_API']
+          OUT_FILE = os.environ['OUT_FILE']
+
+          UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+
+          def fetch(url, data=None, ctype=None, timeout=40):
+              headers = {'User-Agent': UA, 'Accept': '*/*', 'Referer': DECODER_URL}
+              if ctype:
+                  headers['Content-Type'] = ctype
+              req = urllib.request.Request(url, data=data, headers=headers)
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read().decode('utf-8', 'replace')
+
+          # 1) 用第二个网址解密：先读工具页，尽量从 HTML/JS 里找出它真正调用的后端接口
+          apis = []
+          try:
+              page = fetch(DECODER_URL)
+              scripts = re.findall(r'<script[^>]+src=["\']([^"\']+)', page, re.I)
+              blobs = [page]
+              for src in scripts[:10]:
+                  try:
+                      blobs.append(fetch(urllib.parse.urljoin(DECODER_URL, src)))
+                  except Exception as e:
+                      print('skip script', src, e)
+              for blob in blobs:
+                  for p in re.findall(r'["\']([^"\']*(?:api|decode)[^"\']*\.php[^"\']*)["\']', blob, re.I):
+                      apis.append(urllib.parse.urljoin(DECODER_URL, p))
+          except Exception as e:
+              print('读取解密工具页失败，使用兜底接口:', e)
+          apis.append(DECODE_API)
+          apis.append(urllib.parse.urljoin(DECODER_URL, 'api/decode.php'))
+          apis = list(dict.fromkeys(apis))
+
+          # 2) 把第一个网址作为「接口地址」提交给解密接口，兼容常见参数名与 GET/POST 形式
+          candidates = []
+          for api in apis:
+              candidates.append(('POST', api, {'url': CONFIG_URL}))
+              candidates.append(('POST', api, {'api': CONFIG_URL}))
+              candidates.append(('POST', api, {'address': CONFIG_URL}))
+              candidates.append(('GET', api + ('&' if '?' in api else '?') + 'url=' + urllib.parse.quote(CONFIG_URL, safe=''), None))
+          candidates.append(('POST_JSON', DECODE_API, {'url': CONFIG_URL}))
+
+          decoded = ''
+          for kind, api, payload in candidates:
+              try:
+                  if kind == 'GET':
+                      text = fetch(api)
+                  elif kind == 'POST_JSON':
+                      text = fetch(api, json.dumps(payload).encode(), 'application/json')
+                  else:
+                      text = fetch(api, urllib.parse.urlencode(payload).encode(), 'application/x-www-form-urlencoded')
+                  if 'spider' in text.lower():
+                      decoded = text
+                      print('解密成功:', kind, api)
+                      break
+              except Exception as e:
+                  print('解密候选失败:', kind, api, e)
+          if not decoded:
+              raise SystemExit('解密失败：没有拿到含 spider 的结果，请核对 DECODE_API 与参数名（可在浏览器 Network 面板查看）')
+
+          # 3) 从解密结果里取 spider 后面的 htrps:／／xxxxxx.png，忽略其后的 md5
+          def variants(text):
+              yield text
+              yield text.replace('\\"', '"').replace('\\/', '/')
+              try:
+                  obj = json.loads(text)
+                  def walk(o):
+                      if isinstance(o, str):
+                          yield o
+                      elif isinstance(o, dict):
+                          for v in o.values():
+                              yield from walk(v)
+                      elif isinstance(o, list):
+                          for v in o:
+                              yield from walk(v)
+                  for s in walk(obj):
+                      yield s
+                      yield s.replace('\\"', '"').replace('\\/', '/')
+              except Exception:
+                  pass
+
+          png_url = ''
+          for text in variants(decoded):
+              # 定位 "spider" 后的取值，兼容转义与不同引号
+              m = re.search(r'["\']?spider["\']?\s*[:=]\s*["\']?([^"\',}\]]+)', text, re.I)
+              if not m:
+                  continue
+              s = m.group(1).replace('／', '/').replace('\\', '/')
+              s = re.sub(r'^htrps', 'https', s, flags=re.I)
+              s = s.replace(':/', '://') if '://' not in s else s
+              # 截到 .png 为止：后面的 ;md5=... / ;<32位hex> 一概忽略
+              hit = re.search(r'https?://[^\s"\';,\\]+\.png', s, re.I)
+              if hit:
+                  png_url = hit.group(0)
+                  break
+          if not png_url:
+              raise SystemExit('未在 spider 后找到有效的 .png 链接')
+          print('spider 链接:', png_url)
+
+          # 4) 强制下载：不看 md5、不比对新旧内容；覆盖已有文件，不存在则新建
+          if os.path.exists(OUT_FILE):
+              os.remove(OUT_FILE)
+          req = urllib.request.Request(png_url, headers={'User-Agent': UA, 'Referer': CONFIG_URL})
+          with urllib.request.urlopen(req, timeout=90) as r, open(OUT_FILE, 'wb') as f:
+              shutil.copyfileobj(r, f)
+          size = os.path.getsize(OUT_FILE)
+          if size == 0:
+              raise SystemExit('下载到空文件，终止提交')
+          print('已强制写入', OUT_FILE, size, 'bytes')
+          PY
+
+      - name: 提交并推送 aa.png
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f aa.png
+          # --allow-empty：源图未更新时也强制产生一次运行记录；不需要可去掉
+          git commit --allow-empty -m "chore: 强制更新 aa.png $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push
