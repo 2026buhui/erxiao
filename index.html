@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>随心播放器 · MP3 / MP4</title>
+<style>
+  :root{
+    --glass: rgba(20, 22, 30, .55);
+    --line: rgba(255,255,255,.18);
+    --txt: #f5f6fa;
+    --sub: rgba(245,246,250,.65);
+    --accent: #7dd3fc;
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+  html,body{height:100%; margin:0}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    color:var(--txt); overflow:hidden;
+    background:linear-gradient(135deg,#1b2735 0%,#2a1f3d 50%,#0f2027 100%);
+  }
+  /* ===== 随机背景图层（双层交叉淡入） ===== */
+  #bg{position:fixed; inset:0; z-index:0}
+  .bg-layer{
+    position:absolute; inset:0; background-size:cover; background-position:center;
+    opacity:0; transition:opacity 1.2s ease; transform:scale(1.04);
+  }
+  .bg-layer.show{opacity:1}
+  #mask{position:fixed; inset:0; z-index:1; background:linear-gradient(180deg,rgba(8,10,18,.45),rgba(8,10,18,.75)); backdrop-filter:blur(2px)}
+  /* ===== 布局 ===== */
+  .app{position:relative; z-index:2; height:100%; display:flex; flex-direction:column; padding:16px 16px calc(16px + env(safe-area-inset-bottom))}
+  header{display:flex; align-items:center; justify-content:space-between; gap:10px}
+  .brand{font-size:17px; font-weight:700; letter-spacing:1px; display:flex; align-items:center; gap:8px}
+  .brand i{width:9px;height:9px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px var(--accent)}
+  .tag{font-size:11px; color:var(--sub); border:1px solid var(--line); padding:4px 9px; border-radius:999px; background:var(--glass)}
+  .icon-btn{
+    border:1px solid var(--line); background:var(--glass); color:var(--txt);
+    width:36px;height:36px;border-radius:12px;font-size:16px;cursor:pointer;
+    display:grid;place-items:center; backdrop-filter:blur(10px); transition:.2s;
+  }
+  .icon-btn:active{transform:scale(.92)}
+  /* ===== 播放舞台 ===== */
+  .stage{flex:1; min-height:0; display:grid; place-items:center; padding:14px 0; position:relative}
+  .media{
+    position:absolute; width:100%; height:100%; object-fit:contain;
+    display:none; border-radius:18px; background:#000;
+  }
+  .media.active{display:block}
+  #audio-art{
+    width:min(58vw,230px); aspect-ratio:1; border-radius:50%;
+    background:radial-gradient(circle at 35% 30%,rgba(255,255,255,.22),rgba(255,255,255,.04) 60%,rgba(0,0,0,.35));
+    border:1px solid var(--line); box-shadow:0 18px 60px rgba(0,0,0,.45);
+    display:none; place-items:center; animation:spin 18s linear infinite;
+  }
+  #audio-art.show{display:grid}
+  #audio-art::after{content:""; width:34%; aspect-ratio:1; border-radius:50%; background:var(--glass); border:1px solid var(--line)}
+  #audio-art span{position:absolute; font-size:42px; filter:drop-shadow(0 2px 8px rgba(0,0,0,.5))}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .paused #audio-art{animation-play-state:paused}
+  #now{position:absolute; left:4px; bottom:4px; right:4px; font-size:13px; color:var(--sub); text-align:center; text-shadow:0 1px 6px #000; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  /* ===== 控制条 ===== */
+  .panel{
+    background:var(--glass); border:1px solid var(--line); border-radius:20px;
+    padding:14px; backdrop-filter:blur(18px); box-shadow:0 12px 40px rgba(0,0,0,.35);
+  }
+  .row{display:flex; align-items:center; gap:10px}
+  .row + .row{margin-top:10px}
+  #seek{flex:1; width:100%}
+  input[type=range]{
+    -webkit-appearance:none; appearance:none; height:4px; border-radius:99px;
+    background:rgba(255,255,255,.25); outline:none; cursor:pointer;
+  }
+  input[type=range]::-webkit-slider-thumb{
+    -webkit-appearance:none; width:13px;height:13px;border-radius:50%;
+    background:var(--accent); box-shadow:0 0 8px var(--accent);
+  }
+  input[type=range]::-moz-range-thumb{width:13px;height:13px;border:0;border-radius:50%;background:var(--accent)}
+  .time{font-size:11px; color:var(--sub); font-variant-numeric:tabular-nums; min-width:38px; text-align:center}
+  .main-ctrl{justify-content:center; gap:22px}
+  .main-ctrl button{
+    border:0; background:none; color:var(--txt); font-size:22px; cursor:pointer; width:44px;height:44px;
+  }
+  #play{
+    width:56px;height:56px;border-radius:50%; font-size:24px;
+    background:linear-gradient(135deg,#7dd3fc,#a78bfa); color:#10131c;
+    box-shadow:0 6px 22px rgba(125,211,252,.35);
+  }
+  .mini{font-size:11px; color:var(--sub); border:1px solid var(--line); background:rgba(255,255,255,.06); padding:6px 10px; border-radius:10px; cursor:pointer}
+  #vol{width:80px}
+  /* ===== 播放列表 ===== */
+  #list{
+    position:absolute; left:16px; right:16px; bottom:calc(150px + env(safe-area-inset-bottom));
+    max-height:44vh; overflow:auto; background:rgba(16,18,26,.88); border:1px solid var(--line);
+    border-radius:18px; padding:8px; backdrop-filter:blur(20px); display:none;
+  }
+  #list.show{display:block}
+  #list div{
+    padding:10px 12px; border-radius:12px; font-size:13px; cursor:pointer;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--sub);
+  }
+  #list div.on{background:rgba(125,211,252,.16); color:var(--txt)}
+  /* ===== 声音解锁 / 提示 ===== */
+  #unlock{
+    position:fixed; z-index:9; left:50%; top:50%; transform:translate(-50%,-50%);
+    background:rgba(16,18,26,.9); border:1px solid var(--line); border-radius:18px;
+    padding:18px 22px; text-align:center; display:none; backdrop-filter:blur(20px);
+  }
+  #unlock.show{display:block}
+  #unlock p{margin:0 0 12px; font-size:13px; color:var(--sub); line-height:1.6}
+  #unlock button{
+    border:0; border-radius:999px; padding:10px 24px; font-size:14px; font-weight:700; cursor:pointer;
+    background:linear-gradient(135deg,#7dd3fc,#a78bfa); color:#10131c;
+  }
+  #toast{
+    position:fixed; z-index:10; left:50%; bottom:calc(160px + env(safe-area-inset-bottom));
+    transform:translateX(-50%); background:rgba(0,0,0,.75); padding:9px 16px; border-radius:999px;
+    font-size:12px; opacity:0; transition:opacity .3s; pointer-events:none; white-space:nowrap;
+  }
+  #toast.show{opacity:1}
+  @media (min-width:720px){ .app{max-width:820px; margin:0 auto} #list{left:50%; transform:translateX(-50%); width:788px} }
+</style>
+</head>
+<body>
+
+<div id="bg"><div class="bg-layer" id="bgA"></div><div class="bg-layer" id="bgB"></div></div>
+<div id="mask"></div>
+
+<div class="app" id="app">
+  <header>
+    <div class="brand"><i></i>随心播放器</div>
+    <div style="display:flex;align-items:center;gap:8px">
+      <span class="tag">MP3 / MP4</span>
+      <button class="icon-btn" id="bgBtn" title="换张背景">🖼</button>
+      <button class="icon-btn" id="listBtn" title="播放列表">☰</button>
+    </div>
+  </header>
+
+  <section class="stage">
+    <video class="media" id="video" playsinline preload="metadata"></video>
+    <audio class="media" id="audio" preload="metadata"></audio>
+    <div id="audio-art"><span>🎵</span></div>
+    <div id="now">准备就绪</div>
+  </section>
+
+  <div id="list"></div>
+
+  <footer class="panel">
+    <div class="row">
+      <span class="time" id="cur">00:00</span>
+      <input type="range" id="seek" value="0" min="0" max="100" step="0.1">
+      <span class="time" id="dur">00:00</span>
+    </div>
+    <div class="row main-ctrl">
+      <button id="prev" title="上一首">⏮</button>
+      <button id="play" title="播放/暂停">▶</button>
+      <button id="next" title="下一首">⏭</button>
+    </div>
+    <div class="row" style="justify-content:space-between">
+      <button class="mini" id="modeBtn">🔁 列表循环</button>
+      <div class="row" style="flex:0 0 auto">
+        <span style="font-size:13px">🔊</span>
+        <input type="range" id="vol" min="0" max="1" step="0.01" value="0.8">
+      </div>
+      <button class="mini" id="fullBtn">⛶ 全屏</button>
+    </div>
+  </footer>
+</div>
+
+<div id="unlock">
+  <p id="unlockText">浏览器已允许自动播放，点击开启声音 🔊</p>
+  <button id="unlockBtn">开启声音</button>
+</div>
+<div id="toast"></div>
+
+<script>
+/* ================================================================
+ *  配置区 ①：内置 URL 播放源
+ *  把下面的示例直链换成你自己的 mp3 / mp4 地址即可；
+ *  运行时也可以调用 MediaPlayer.play(url) / MediaPlayer.load([...]) 传入。
+ * ================================================================ */
+const BUILTIN_URLS = [
+  { url:'https://vd3.bdstatic.com/mda-mekfm7wu6f4rtt99/1080p/cae_h264/162159531842084671/mda-mekfm7wu6f4rtt99.mp4', title:'铁野摩托', type:'video' },
+  { url:'https://vd2.bdstatic.com/mda-mhig1c3sw223mx8p/1080p/cae_h264/1629380139191731149/mda-mhig1c3sw223mx8p.mp4', title:'9首DJ舞曲', type:'video' },
+  // 含中文/空格/括号的路径用 encodeURI 包一层更稳，避免 400/404
+  { url:encodeURI('https://jing.kz.ci/audio/铁血丹心(无线电视剧射雕英雄传之铁血丹心主题曲)(Album Version) - 罗文、甄妮.mp3'), title:'铁血丹心', type:'audio' },
+  { url:encodeURI('https://jing.kz.ci/audio/千千阙歌 - 陈慧娴.mp3'), title:'千千阙歌', type:'audio' }
+];
+
+/* 配置区 ②：随机背景图池（可任意增删，也支持 MediaPlayer.setBackgrounds([...])） */
+const BACKGROUND_IMAGES = [
+  'https://picsum.photos/id/1015/1920/1080',
+  'https://picsum.photos/id/1016/1920/1080',
+  'https://picsum.photos/id/1018/1920/1080',
+  'https://picsum.photos/id/1039/1920/1080',
+  'https://picsum.photos/id/1043/1920/1080',
+  'https://picsum.photos/id/1050/1920/1080',
+  'https://picsum.photos/id/1067/1920/1080',
+  'https://picsum.photos/id/1074/1920/1080'
+];
+const BG_INTERVAL = 12000; // 背景随机切换间隔(ms)
+
+/* ================= 基础引用 ================= */
+const $ = id => document.getElementById(id);
+const audioEl = $('audio'), videoEl = $('video');
+const els = [audioEl, videoEl];
+let currentEl = null;
+let playlist = [], index = -1;
+let bgPool = BACKGROUND_IMAGES.slice(), bgTimer = null, bgIdx = -1, bgFront = 0;
+let mode = 'loop'; // loop 列表循环 | single 单曲 | shuffle 随机
+let seeking = false;
+
+/* ================= 工具函数 ================= */
+function guessType(url){
+  const clean = String(url).split('?')[0].toLowerCase();
+  if (/\.(mp4|m4v|webm|ogv|mov|mkv)$/.test(clean)) return 'video';
+  return 'audio';
+}
+function shortName(url){
+  try { return decodeURIComponent(String(url).split('?')[0].split('/').pop()) || '未知资源'; }
+  catch(e){ return '未知资源'; }
+}
+function normalize(item){
+  if (typeof item === 'string') item = { url:item };
+  return { url:item.url, title:item.title || shortName(item.url), type:item.type || guessType(item.url) };
+}
+function fmt(s){
+  if (!isFinite(s) || s < 0) s = 0;
+  const m = Math.floor(s/60), x = Math.floor(s%60);
+  return String(m).padStart(2,'0') + ':' + String(x).padStart(2,'0');
+}
+let toastTimer;
+function toast(msg){
+  $('toast').textContent = msg; $('toast').classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(()=>$('toast').classList.remove('show'), 1800);
+}
+
+/* ================= 播放器核心 ================= */
+function useEl(type){
+  const el = type === 'video' ? videoEl : audioEl;
+  const other = type === 'video' ? audioEl : videoEl;
+  other.pause(); other.classList.remove('active');
+  if (currentEl && currentEl !== el) currentEl.pause();
+  els.forEach(e => e.classList.toggle('active', e === el));
+  currentEl = el;
+  el.muted = isMuted; el.volume = volume;
+  $('audio-art').classList.toggle('show', type === 'audio');
+  $('app').classList.remove('paused');
+}
+async function playIndex(i, auto = true){
+  if (!playlist.length) { toast('播放列表为空，请先传入 URL'); return; }
+  index = (i + playlist.length) % playlist.length;
+  const item = playlist[index];
+  useEl(item.type);
+  currentEl.src = item.url;
+  currentEl.load();
+  $('now').textContent = item.title;
+  $('cur').textContent = '00:00'; $('dur').textContent = '00:00'; $('seek').value = 0;
+  renderList();
+  if (auto){
+    try { await currentEl.play(); }
+    catch(err){ showUnlock('浏览器拦截了自动播放，点击开始 ▶'); }
+  }
+}
+function handleEnded(){
+  if (mode === 'single') { playIndex(index); return; }
+  const nextIdx = mode === 'shuffle'
+    ? (playlist.length > 1 ? (()=>{ let n; do { n = Math.floor(Math.random()*playlist.length); } while(n === index); return n; })() : index)
+    : index + 1;
+  playIndex(nextIdx);
+}
+function updateProgress(){
+  if (!currentEl) return;
+  const d = currentEl.duration, c = currentEl.currentTime;
+  $('cur').textContent = fmt(c); $('dur').textContent = fmt(d);
+  if (!seeking && isFinite(d) && d > 0) $('seek').value = (c/d)*100;
+}
+function updatePlayBtn(){
+  const playing = currentEl && !currentEl.paused;
+  $('play').textContent = playing ? '⏸' : '▶';
+  $('app').classList.toggle('paused', !playing);
+}
+let isMuted = true, volume = 0.8; // 首次静音自动播放，绕过浏览器限制
+
+els.forEach(el => {
+  el.addEventListener('timeupdate', ()=>{ if (el === currentEl) updateProgress(); });
+  el.addEventListener('loadedmetadata', ()=>{ if (el === currentEl) updateProgress(); });
+  el.addEventListener('ended', ()=>{ if (el === currentEl) handleEnded(); });
+  el.addEventListener('play', ()=>{ if (el === currentEl) updatePlayBtn(); });
+  el.addEventListener('pause', ()=>{ if (el === currentEl) updatePlayBtn(); });
+  el.addEventListener('error', ()=>{ if (el === currentEl && el.src) toast('资源加载失败，请检查链接是否可用'); });
+});
+
+function renderList(){
+  $('list').innerHTML = playlist.map((it,i)=>
+    `<div class="${i===index?'on':''}" data-i="${i}">${i===index?'▶ ':''}${it.title.replace(/</g,'&lt;')}</div>`
+  ).join('') || '<div>（暂无资源）</div>';
+}
+
+/* ================= 随机背景图 ================= */
+const layers = [$('bgA'), $('bgB')];
+function setBg(url){
+  const next = layers[1 - bgFront];
+  const img = new Image();
+  img.onload = () => {
+    next.style.backgroundImage = `url("${url}")`;
+    next.classList.add('show');
+    layers[bgFront].classList.remove('show');
+    bgFront = 1 - bgFront;
+  };
+  img.src = url; // 加载失败则保持当前背景，不影响播放
+}
+function randomBg(){
+  if (!bgPool.length) return;
+  let i;
+  if (bgPool.length === 1) i = 0;
+  else do { i = Math.floor(Math.random()*bgPool.length); } while (i === bgIdx);
+  bgIdx = i; setBg(bgPool[i]);
+}
+function startBg(){ clearInterval(bgTimer); bgTimer = setInterval(randomBg, BG_INTERVAL); }
+
+/* ================= 交互绑定 ================= */
+$('play').onclick = () => {
+  if (!currentEl) return;
+  currentEl.paused ? currentEl.play().catch(()=>showUnlock('点击开始播放 ▶')) : currentEl.pause();
+};
+$('prev').onclick = () => playIndex(index - 1);
+$('next').onclick = () => playIndex(index + 1);
+$('seek').addEventListener('input', e => { seeking = true; if (currentEl && isFinite(currentEl.duration)) $('cur').textContent = fmt(e.target.value/100*currentEl.duration); });
+$('seek').addEventListener('change', e => {
+  if (currentEl && isFinite(currentEl.duration)) currentEl.currentTime = e.target.value/100*currentEl.duration;
+  seeking = false;
+});
+$('vol').oninput = e => {
+  volume = parseFloat(e.target.value);
+  els.forEach(el => el.volume = volume);
+  if (volume > 0) { isMuted = false; els.forEach(el => el.muted = false); }
+};
+$('modeBtn').onclick = () => {
+  mode = mode === 'loop' ? 'shuffle' : mode === 'shuffle' ? 'single' : 'loop';
+  $('modeBtn').textContent = { loop:'🔁 列表循环', shuffle:'🔀 随机播放', single:'🔂 单曲循环' }[mode];
+};
+$('bgBtn').onclick = () => { randomBg(); startBg(); toast('已随机切换背景 🖼'); };
+$('listBtn').onclick = () => $('list').classList.toggle('show');
+$('list').onclick = e => {
+  const d = e.target.closest('[data-i]');
+  if (d) { playIndex(+d.dataset.i); $('list').classList.remove('show'); }
+};
+$('fullBtn').onclick = () => {
+  if (currentEl === videoEl && videoEl.requestFullscreen) videoEl.requestFullscreen().catch(()=>toast('当前资源不支持全屏'));
+  else toast('全屏仅对视频资源有效');
+};
+function showUnlock(text){
+  $('unlockText').textContent = text || '浏览器已允许自动播放，点击开启声音 🔊';
+  $('unlock').classList.add('show');
+}
+$('unlockBtn').onclick = async () => {
+  isMuted = false; els.forEach(el => { el.muted = false; el.volume = volume; });
+  $('unlock').classList.remove('show');
+  if (currentEl) { try { await currentEl.play(); } catch(e){} }
+};
+
+/* ================================================================
+ *  对外开放接口（内置 URL 播放接口）
+ *  控制台或任意脚本中均可调用：
+ *    MediaPlayer.play('https://xxx/a.mp3', {title:'歌名', type:'audio'})
+ *    MediaPlayer.load([{url:'...mp4', title:'...'}, '...mp3'])  // 载入列表并自动播放
+ *    MediaPlayer.setBackgrounds(['https://xxx/bg.jpg'])        // 更换背景图池
+ *  另有 next / prev / pause / resume / toggle / add / nextBackground
+ * ================================================================ */
+window.MediaPlayer = {
+  play(url, opts = {}){
+    const item = normalize(typeof url === 'string' ? Object.assign({}, opts, {url}) : url);
+    const i = playlist.findIndex(x => x.url === item.url);
+    return playIndex(i >= 0 ? i : (playlist.push(item), playlist.length - 1));
+  },
+  load(list, autoplay = true){
+    playlist = (Array.isArray(list) ? list : [list]).map(normalize);
+    renderList();
+    if (autoplay && playlist.length) return playIndex(0);
+  },
+  add(url, opts = {}){
+    playlist.push(normalize(typeof url === 'string' ? Object.assign({}, opts, {url}) : url));
+    renderList();
+  },
+  next: () => playIndex(index + 1),
+  prev: () => playIndex(index - 1),
+  pause: () => currentEl && currentEl.pause(),
+  resume: () => currentEl && currentEl.play(),
+  toggle: () => $('play').click(),
+  setBackgrounds(arr){ bgPool = Array.isArray(arr) ? arr.slice() : [arr]; bgIdx = -1; randomBg(); startBg(); },
+  nextBackground: randomBg,
+  get state(){ return { index, current: playlist[index] || null, playlist: playlist.slice(), mode, paused: !currentEl || currentEl.paused }; }
+};
+
+/* ================= 启动：默认自动播放 + 随机背景 ================= */
+(function init(){
+  renderList();
+  randomBg(); startBg();
+  window.MediaPlayer.load(BUILTIN_URLS, false); // 载入内置列表
+  playIndex(0).then(() => { if (currentEl && !currentEl.paused) showUnlock(); });
+})();
+</script>
+</body>
+</html>
