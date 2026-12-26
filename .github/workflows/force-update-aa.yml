@@ -1,0 +1,62 @@
+# 放到仓库 .github/workflows/force-update-aa.yml
+# 每日 23:00(Asia/Shanghai) = 15:00 UTC 强制更新 aa.png
+name: force-update-aa
+
+on:
+  schedule:
+    - cron: '0 15 * * *'   # UTC 15:00 → 北京 23:00
+  workflow_dispatch:        # 支持手动触发
+
+permissions:
+  contents: write
+
+concurrency:
+  group: force-update-aa
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install deps
+        run: pip install requests
+
+      - name: 自测解析逻辑（不联网）
+        run: python sync_aa_offline.py --self-test
+
+      - name: 解密并强制下载覆盖 aa.png
+        run: |
+          python sync_aa_offline.py \
+            --src "https://15318.kstore.space/easytv.jpg" \
+            --out aa.png \
+            --header "Referer: http://xn--nsr30b.cc/jm/"
+
+      - name: 校验 aa.png 是有效 PNG
+        run: |
+          python - <<'PY'
+          import hashlib,os,sys
+          p="aa.png"
+          assert os.path.exists(p), "aa.png 不存在"
+          b=open(p,"rb").read()
+          assert b[:4]==b"\x89PNG", f"非PNG文件,头={b[:4].hex()}"
+          print(f"[ok] aa.png bytes={len(b)} md5={hashlib.md5(b).hexdigest()}")
+          PY
+
+      - name: 提交 aa.png（有变化才提交）
+        run: |
+          git config user.name  "aa-bot"
+          git config user.email "aa-bot@users.noreply.github.com"
+          git add -f aa.png
+          if git diff --quiet --cached; then
+            echo "aa.png 无变化，跳过提交"
+          else
+            git commit -m "chore: 每日强制更新 aa.png $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            git push
+          fi
