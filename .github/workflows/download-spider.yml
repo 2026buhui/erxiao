@@ -1,0 +1,97 @@
+name: 每日强制下载 spider.jar
+
+# UTC 0:00 == 北京时间 8:00；GitHub cron 按 UTC 计
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:      # 方便手动跑一次验证
+
+permissions:
+  contents: write          # 需要把 spider.jar 提交回仓库
+
+concurrency:
+  group: spider-jar
+  cancel-in-progress: false
+
+env:
+  # 依次尝试，任意一个成功即可
+  API_URLS: >-
+    https://dl.kstore.dev/download/19133/api.json
+    https://jiekou.app.workbuddy.host/api.json?sharecode=K744S56C3P
+  # 两个接口都不可用时的兜底（即 spider 字段指向的"类似链接"）
+  FALLBACK_JAR_URL: 'https://jiekou.app.workbuddy.host/jar/spider.jar?sharecode=K744S56C3P'
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解析 spider 链接并强制下载
+        shell: bash
+        run: |
+          set -euo pipefail
+          API_TEXT=""
+
+          for u in $API_URLS; do
+            echo "尝试接口: $u"
+            if body=$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 3 "$u"); then
+              API_TEXT="$body"
+              break
+            fi
+            echo "该接口不可用，尝试下一个"
+          done
+
+          cat > "$RUNNER_TEMP/parse_spider.py" <<'PY'
+          import re, sys
+          from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+
+          text = sys.stdin.read()
+          # 取 "spider" 之后一小段文本，兼容 "spider":"url" 与 "spider":{"url":...} 等写法
+          m = re.search(r'"spider"\s*:\s*(.{0,300})', text, re.I | re.S)
+          seg = m.group(1) if m else text
+          urls = re.findall(r'https?://[^\s"\',<>}\\]+', seg)
+          if not urls:
+              sys.exit(0)
+          url = next((u for u in urls if '.jar' in u), urls[0]).rstrip(';,)}')
+          # 忽略链接后面附带的 md5：去掉 md5 类查询参数与 #片段
+          p = urlsplit(url)
+          q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+               if 'md5' not in k.lower()]
+          print(urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), '')))
+          PY
+
+          JAR_URL=""
+          if [ -n "$API_TEXT" ]; then
+            JAR_URL=$(printf '%s' "$API_TEXT" | python3 "$RUNNER_TEMP/parse_spider.py")
+          fi
+          if [ -z "$JAR_URL" ]; then
+            echo "未能从接口解析出 spider 链接，改用兜底链接"
+            JAR_URL="$FALLBACK_JAR_URL"
+          fi
+          echo "最终下载地址: $JAR_URL"
+
+          # 强制：不看缓存、不看旧文件，每次都重新下载并覆盖
+          rm -f spider.jar
+          curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 5 \
+               -H 'Cache-Control: no-cache' "$JAR_URL" -o spider.jar
+
+          test -s spider.jar
+          [ "$(head -c 2 spider.jar)" = "PK" ] || { echo "下载内容不是 jar/zip 格式"; exit 1; }
+          echo "spider.jar 已生成，大小: $(stat -c%s spider.jar) 字节"
+          echo "JAR_URL=$JAR_URL" >> "$GITHUB_ENV"
+
+      - name: 保存 spider.jar 到仓库
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # -f 保证即使 .gitignore 忽略 *.jar / 文件原本不存在也能新建
+          git add -f spider.jar
+          if git diff --cached --quiet; then
+            echo "已强制下载并覆盖，内容无变化，无需提交"
+          else
+            git commit -m "chore: 强制更新 spider.jar $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
+          fi
