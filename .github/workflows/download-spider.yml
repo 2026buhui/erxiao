@@ -44,7 +44,7 @@ jobs:
 
           cat > "$RUNNER_TEMP/parse_spider.py" <<'PY'
           import re, sys
-          from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+          from urllib.parse import urlsplit, urlunsplit, unquote
 
           text = sys.stdin.read()
           # 取 "spider" 之后一小段文本，兼容 "spider":"url" 与 "spider":{"url":...} 等写法
@@ -53,33 +53,64 @@ jobs:
           urls = re.findall(r'https?://[^\s"\',<>}\\]+', seg)
           if not urls:
               sys.exit(0)
-          url = next((u for u in urls if '.jar' in u), urls[0]).rstrip(';,)}')
-          # 忽略链接后面附带的 md5：去掉 md5 类查询参数与 #片段
-          p = urlsplit(url)
-          q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
-               if 'md5' not in k.lower()]
-          print(urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), '')))
+          raw = next((u for u in urls if '.jar' in u), urls[0]).rstrip(';,)}')
+          p = urlsplit(raw)
+          # 接口常把 md5 拼成 ";md5;hash" 或 "%3Bmd5%3Bhash"，不是标准 &md5= 参数
+          q = unquote(p.query).split('#')[0]
+          parts = [x for x in re.split(r'[;&]', q) if x]
+          keep = [x for x in parts
+                  if 'md5' not in x.lower()
+                  and not re.fullmatch(r'[0-9a-fA-F]{32,64}', x)]
+          clean = urlunsplit((p.scheme, p.netloc, p.path, '&'.join(keep), ''))
+          with open(sys.argv[1] + '/raw_url', 'w') as f:
+              f.write(raw)
+          if clean != raw:
+              print('已剥离 md5 尾巴', file=sys.stderr)
+          print(clean)   # stdout 只输出干净链接
           PY
 
-          JAR_URL=""
+          CLEAN=""
           if [ -n "$API_TEXT" ]; then
-            JAR_URL=$(printf '%s' "$API_TEXT" | python3 "$RUNNER_TEMP/parse_spider.py")
+            CLEAN=$(printf '%s' "$API_TEXT" | python3 "$RUNNER_TEMP/parse_spider.py" "$RUNNER_TEMP" || true)
           fi
-          if [ -z "$JAR_URL" ]; then
+          if [ -z "$CLEAN" ]; then
             echo "未能从接口解析出 spider 链接，改用兜底链接"
-            JAR_URL="$FALLBACK_JAR_URL"
+            rm -f "$RUNNER_TEMP/raw_url"
           fi
-          echo "最终下载地址: $JAR_URL"
+
+          CANDIDATES=()
+          if [ -n "$CLEAN" ]; then CANDIDATES+=("$CLEAN"); fi
+          CANDIDATES+=("$FALLBACK_JAR_URL")
+          RAW=$(cat "$RUNNER_TEMP/raw_url" 2>/dev/null || true)
+          if [ -n "$RAW" ] && [ "$RAW" != "$CLEAN" ] && [ "$RAW" != "$FALLBACK_JAR_URL" ]; then
+            CANDIDATES+=("$RAW")   # 最后再试一次接口原链接
+          fi
 
           # 强制：不看缓存、不看旧文件，每次都重新下载并覆盖
           rm -f spider.jar
-          curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 5 \
-               -H 'Cache-Control: no-cache' "$JAR_URL" -o spider.jar
+          OK=0
+          for u in "${CANDIDATES[@]}"; do
+            echo "尝试下载: $u"
+            code=$(curl -sSL --connect-timeout 15 --max-time 300 --retry 2 --retry-delay 5 \
+                 -A 'Mozilla/5.0 (compatible; GitHubActions/1.0)' \
+                 -e 'https://jiekou.app.workbuddy.host/' \
+                 -H 'Cache-Control: no-cache' \
+                 -o spider.jar -w '%{http_code}' "$u" || echo '000')
+            echo "HTTP 状态码: $code, 大小: $(stat -c%s spider.jar 2>/dev/null || echo 0)"
+            if [ "$code" = "200" ] && [ -s spider.jar ] && [ "$(head -c 2 spider.jar)" = "PK" ]; then
+              OK=1
+              echo "JAR_URL=$u" >> "$GITHUB_ENV"
+              break
+            fi
+            echo "响应片段: $(head -c 200 spider.jar 2>/dev/null | tr -d '\0')"
+            rm -f spider.jar
+          done
 
-          test -s spider.jar
-          [ "$(head -c 2 spider.jar)" = "PK" ] || { echo "下载内容不是 jar/zip 格式"; exit 1; }
+          if [ "$OK" != 1 ]; then
+            echo "::error::所有候选链接均下载失败。若状态码为 403 且响应含 policy_default_denied，属服务端网关访问策略拒绝，需服务端放行或换下载源"
+            exit 1
+          fi
           echo "spider.jar 已生成，大小: $(stat -c%s spider.jar) 字节"
-          echo "JAR_URL=$JAR_URL" >> "$GITHUB_ENV"
 
       - name: 保存 spider.jar 到仓库
         shell: bash
